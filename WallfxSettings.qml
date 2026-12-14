@@ -83,8 +83,6 @@ PluginSettings {
         root.activePreset = presetKey
 
         advTimingToggle.value = v.advancedTiming
-        root.saveValue("advancedTiming", v.advancedTiming)
-
         advDrawSlider.value = v.msDraw
         advFillSlider.value = v.msFill
         advBgSlider.value = v.msBg
@@ -124,7 +122,7 @@ PluginSettings {
                 try {
                     const st = JSON.parse(text.trim())
                     root.envSummary = (st.venv ? "Venv: Ready" : "Venv: Not installed")
-                        + "  •  BiRefNet Model: " + (st.model ? "Downloaded" : "Downloads on first warm (~210 MB)")
+                        + "  •  Cutout Model: " + (st.model ? "Downloaded" : "Downloads on first use")
                         + "  •  Cached Outlines: " + st.outlines
                         + "  •  Contagion Pool: " + st.spreads
                 } catch (e) {

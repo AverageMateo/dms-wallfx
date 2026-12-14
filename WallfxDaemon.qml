@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Effects
 import Qt.labs.folderlistmodel
 import Quickshell
 import Quickshell.Wayland
@@ -79,6 +78,7 @@ PluginComponent {
 
     // Carousel state
     property bool carouselOpen: false
+    property bool carouselLoaded: false
 
     // Shader transition state
     property string currentWallpaper: SessionData.wallpaperPath || ""
@@ -95,8 +95,19 @@ PluginComponent {
     property bool _internalSwap: false
     property int gen: 0
     property int readyCount: 0
-    readonly property int screenCount: Math.max(fxScreens.instances.length, 1)
+    readonly property int screenCount: Math.max(Quickshell.screens.length, 1)
     readonly property bool active: phase !== "idle"
+
+    onCarouselOpenChanged: {
+        if (carouselOpen) {
+            carouselUnloadTimer.stop()
+            carouselLoaded = true
+            refreshThumbs()
+            warmTransitions()
+        } else {
+            carouselUnloadTimer.restart()
+        }
+    }
 
     property color ember: "#ff9e64"
     property color ink: "#ffffff"
@@ -289,6 +300,7 @@ PluginComponent {
         watchdog.restart()
 
         eligeProc.targetGen = root.gen
+        eligeProc.outLine = ""
         eligeProc.command = [
             root.wallfxBin, "elige",
             "--mode", root.transitionMode,
@@ -355,6 +367,9 @@ PluginComponent {
         fadeOutAnim.stop()
         watchdog.stop()
         settleTimer.stop()
+        if (eligeProc.running) {
+            eligeProc.running = false
+        }
         if (!root.externalSwap && !root.swapped && root.newPath) {
             root._internalSwap = true
             SessionData.setWallpaper(root.newPath)
@@ -435,6 +450,16 @@ PluginComponent {
         id: watchdog
         interval: 28000
         onTriggered: root.finish()
+    }
+
+    Timer {
+        id: carouselUnloadTimer
+        interval: 250
+        onTriggered: {
+            if (!root.carouselOpen) {
+                root.carouselLoaded = false
+            }
+        }
     }
 
     FrameAnimation {
@@ -532,9 +557,10 @@ PluginComponent {
     }
 
     // ─────────────────── 1. Shader Transition Overlay (WlrLayer.Bottom) ───────────────────
+    // Lazily instantiated only while a transition is active (0 idle RAM/VRAM & Wayland surfaces)
     Variants {
         id: fxScreens
-        model: Quickshell.screens
+        model: root.active ? Quickshell.screens : []
 
         PanelWindow {
             id: fxWin
@@ -548,34 +574,38 @@ PluginComponent {
             WlrLayershell.layer: WlrLayer.Bottom
             WlrLayershell.namespace: "dms:wallfx"
 
+            property bool readySignaled: false
+
             readonly property bool loaded: oldImg.status === Image.Ready
                 && newImg.status === Image.Ready
                 && fieldImg.status === Image.Ready
                 && lineImg.status === Image.Ready
 
-            onLoadedChanged: {
-                if (loaded) root.screenReady()
+            function checkReady() {
+                if (loaded && !readySignaled && root.phase === "loading") {
+                    readySignaled = true
+                    root.screenReady()
+                }
             }
 
-            // Keep current wallpaper preloaded so external changes hold the old frame in 0 ms
-            Image {
-                id: preloadOldImg
-                anchors.fill: parent
-                visible: root.active && root.externalSwap && !fxWin.loaded
-                asynchronous: true
-                cache: true
-                source: (root.oldPath || root.currentWallpaper) ? "file://" + (root.oldPath || root.currentWallpaper) : ""
-                sourceSize: Qt.size(fxWin.width, fxWin.height)
-                fillMode: Image.PreserveAspectCrop
+            onLoadedChanged: checkReady()
+            Component.onCompleted: checkReady()
+
+            Connections {
+                target: root
+                function onGenChanged() { fxWin.readySignaled = false }
+                function onPhaseChanged() { fxWin.checkReady() }
             }
 
+            // Reused as both the external-swap hold frame and shader oldTex (no duplicate texture or pixmap cache)
             Image {
                 id: oldImg
-                visible: false
+                anchors.fill: parent
+                visible: root.active && root.externalSwap && !fxWin.loaded && status === Image.Ready
                 asynchronous: true
                 cache: false
                 source: root.oldPath ? "file://" + root.oldPath : ""
-                sourceSize: Qt.size(fxWin.width, fxWin.height)
+                sourceSize: Qt.size(Math.max(fxWin.width, 1), Math.max(fxWin.height, 1))
                 fillMode: Image.PreserveAspectCrop
             }
 
@@ -585,7 +615,7 @@ PluginComponent {
                 asynchronous: true
                 cache: false
                 source: root.newPath ? "file://" + root.newPath : ""
-                sourceSize: Qt.size(fxWin.width, fxWin.height)
+                sourceSize: Qt.size(Math.max(fxWin.width, 1), Math.max(fxWin.height, 1))
                 fillMode: Image.PreserveAspectCrop
             }
 
@@ -663,300 +693,327 @@ PluginComponent {
         sortField: FolderListModel.Name
     }
 
-    PanelWindow {
-        id: carouselWin
-        visible: root.carouselOpen || stage.opacity > 0
-        anchors { top: true; bottom: true; left: true; right: true }
-        exclusiveZone: 0
-        color: "transparent"
-        WlrLayershell.layer: WlrLayer.Overlay
-        WlrLayershell.keyboardFocus: root.carouselOpen ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
-        WlrLayershell.namespace: "dms:wallfx-carousel"
+    // Lazily instantiated only while carousel is open or fading out (frees EGL surface & thumbnails on close)
+    LazyLoader {
+        id: carouselLoader
+        active: root.carouselLoaded
 
-        Item {
-            id: stage
-            anchors.fill: parent
-            focus: true
-            opacity: root.carouselOpen ? 1 : 0
+        PanelWindow {
+            id: carouselWin
+                visible: true
+                anchors { top: true; bottom: true; left: true; right: true }
+                exclusiveZone: 0
+                color: "transparent"
+                WlrLayershell.layer: WlrLayer.Overlay
+                WlrLayershell.keyboardFocus: root.carouselOpen ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+                WlrLayershell.namespace: "dms:wallfx-carousel"
 
-            Behavior on opacity {
-                NumberAnimation {
-                    duration: root.carouselOpen ? 210 : 120
-                    easing.type: root.carouselOpen ? Easing.OutCubic : Easing.InCubic
-                }
-            }
+                Item {
+                    id: stage
+                    anchors.fill: parent
+                    focus: true
+                    property bool shown: false
+                    opacity: (root.carouselOpen && shown) ? 1 : 0
 
-            Connections {
-                target: root
-                function onCarouselOpenChanged() {
-                    if (!root.carouselOpen) return
-                    stage.forceActiveFocus()
-                    root.refreshThumbs()
-                    root.warmTransitions()
-                    carousel.ensureLoopCentered()
-                }
-            }
-
-            Keys.onEscapePressed: root.carouselOpen = false
-            Keys.onLeftPressed: carousel.decrementCurrentIndex()
-            Keys.onRightPressed: carousel.incrementCurrentIndex()
-            Keys.onReturnPressed: carousel.applyCurrent()
-            Keys.onEnterPressed: carousel.applyCurrent()
-            Keys.onPressed: (event) => {
-                if (event.key === Qt.Key_H || event.key === Qt.Key_A) {
-                    carousel.decrementCurrentIndex()
-                    event.accepted = true
-                } else if (event.key === Qt.Key_L || event.key === Qt.Key_D) {
-                    carousel.incrementCurrentIndex()
-                    event.accepted = true
-                } else if (event.key === Qt.Key_R) {
-                    if (carousel.realCount > 1) {
-                        const step = 1 + Math.floor(Math.random() * (carousel.realCount - 1))
-                        carousel.currentIndex += (Math.random() < 0.5 ? step : -step)
+                    Behavior on opacity {
+                        NumberAnimation {
+                            duration: root.carouselOpen ? 210 : 120
+                            easing.type: root.carouselOpen ? Easing.OutCubic : Easing.InCubic
+                        }
                     }
-                    event.accepted = true
-                }
-            }
 
-            WheelHandler {
-                onWheel: (e) => {
-                    if (e.angleDelta.y > 0 || e.angleDelta.x > 0) carousel.decrementCurrentIndex()
-                    else carousel.incrementCurrentIndex()
-                }
-            }
+                    onOpacityChanged: {
+                        if (!root.carouselOpen && opacity <= 0.001) {
+                            carouselUnloadTimer.stop()
+                            root.carouselLoaded = false
+                        }
+                    }
 
-            // Subtle dark backdrop so skewed cards pop over any window
-            Rectangle {
-                anchors.fill: parent
-                color: Qt.rgba(0, 0, 0, 0.42)
-            }
+                    Component.onCompleted: {
+                        carousel.ensureLoopCentered()
+                        stage.forceActiveFocus()
+                        Qt.callLater(() => {
+                            if (root.carouselOpen) {
+                                stage.shown = true
+                            }
+                        })
+                    }
 
-            MouseArea {
-                anchors.fill: parent
-                z: -1
-                onClicked: root.carouselOpen = false
-            }
+                    Connections {
+                        target: root
+                        function onCarouselOpenChanged() {
+                            if (!root.carouselOpen) return
+                            stage.shown = true
+                            stage.forceActiveFocus()
+                            carousel.ensureLoopCentered()
+                        }
+                    }
 
-            ListView {
-                id: carousel
-                anchors {
-                    left: parent.left
-                    right: parent.right
-                    verticalCenter: parent.verticalCenter
-                    verticalCenterOffset: -10
-                }
-                height: 560
-                orientation: ListView.Horizontal
-                readonly property int loopMultiplier: 200
-                readonly property int baseCycle: 100
-                readonly property int realCount: wallModel.count
-                readonly property int realCurrentIndex: realCount > 0 && currentIndex >= 0
-                    ? ((currentIndex % realCount) + realCount) % realCount
-                    : 0
-                property bool instantJump: false
-                property bool initializedLoop: false
+                    Keys.onEscapePressed: root.carouselOpen = false
+                    Keys.onLeftPressed: carousel.decrementCurrentIndex()
+                    Keys.onRightPressed: carousel.incrementCurrentIndex()
+                    Keys.onReturnPressed: carousel.applyCurrent()
+                    Keys.onEnterPressed: carousel.applyCurrent()
+                    Keys.onPressed: (event) => {
+                        if (event.key === Qt.Key_H || event.key === Qt.Key_A) {
+                            carousel.decrementCurrentIndex()
+                            event.accepted = true
+                        } else if (event.key === Qt.Key_L || event.key === Qt.Key_D) {
+                            carousel.incrementCurrentIndex()
+                            event.accepted = true
+                        } else if (event.key === Qt.Key_R) {
+                            if (carousel.realCount > 1) {
+                                const step = 1 + Math.floor(Math.random() * (carousel.realCount - 1))
+                                carousel.currentIndex += (Math.random() < 0.5 ? step : -step)
+                            }
+                            event.accepted = true
+                        }
+                    }
 
-                model: realCount > 0 ? realCount * loopMultiplier : 0
-                property real iw: 720
-                property real ih: 406
-                property real skew: -0.35
-                property real bw: 3
-                property real slotW: 360
-                property real sideBase: 0.56
-                readonly property real imgW: iw + ih * Math.abs(skew) + 12
-                spacing: 0
-                clip: false
-                cacheBuffer: 2500
-                highlightRangeMode: ListView.StrictlyEnforceRange
-                preferredHighlightBegin: (width - slotW) / 2
-                preferredHighlightEnd: (width + slotW) / 2
-                highlightMoveDuration: instantJump ? 0 : 420
-                highlightMoveVelocity: instantJump ? -1 : 3000
-                snapMode: ListView.SnapToItem
-                boundsBehavior: Flickable.StopAtBounds
-                maximumFlickVelocity: 6000
+                    WheelHandler {
+                        onWheel: (e) => {
+                            if (e.angleDelta.y > 0 || e.angleDelta.x > 0) carousel.decrementCurrentIndex()
+                            else carousel.incrementCurrentIndex()
+                        }
+                    }
 
-                function jumpToRealIndex(rIdx) {
-                    if (realCount <= 0) return
-                    const clamped = ((rIdx % realCount) + realCount) % realCount
-                    const targetVirtual = baseCycle * realCount + clamped
-                    instantJump = true
-                    currentIndex = targetVirtual
-                    positionViewAtIndex(targetVirtual, ListView.Center)
-                    instantJump = false
-                    initializedLoop = true
-                }
+                    // Subtle dark backdrop so skewed cards pop over any window
+                    Rectangle {
+                        anchors.fill: parent
+                        color: Qt.rgba(0, 0, 0, 0.42)
+                    }
 
-                function findActiveRealIndex() {
-                    const active = SessionData.wallpaperPath || root.currentWallpaper
-                    if (active && realCount > 0) {
-                        for (let i = 0; i < realCount; i++) {
-                            if (root.originalOf(wallModel.get(i, "fileName")) === active) {
-                                return i
+                    MouseArea {
+                        anchors.fill: parent
+                        z: -1
+                        onClicked: root.carouselOpen = false
+                    }
+
+                    ListView {
+                        id: carousel
+                        anchors {
+                            left: parent.left
+                            right: parent.right
+                            verticalCenter: parent.verticalCenter
+                            verticalCenterOffset: -10
+                        }
+                        height: 560
+                        orientation: ListView.Horizontal
+                        readonly property int loopMultiplier: 200
+                        readonly property int baseCycle: 100
+                        readonly property int realCount: wallModel.count
+                        readonly property int realCurrentIndex: realCount > 0 && currentIndex >= 0
+                            ? ((currentIndex % realCount) + realCount) % realCount
+                            : 0
+                        property bool instantJump: false
+                        property bool initializedLoop: false
+
+                        model: realCount > 0 ? realCount * loopMultiplier : 0
+                        property real iw: 720
+                        property real ih: 406
+                        property real skew: -0.35
+                        property real bw: 3
+                        property real slotW: 360
+                        property real sideBase: 0.56
+                        readonly property real imgW: iw + ih * Math.abs(skew) + 12
+                        readonly property size thumbSourceSize: Qt.size(Math.ceil(imgW), Math.ceil(ih))
+                        readonly property matrix4x4 cardShearMatrix: Qt.matrix4x4(
+                            1, skew, 0, -skew * ih / 2,
+                            0, 1, 0, 0,
+                            0, 0, 1, 0,
+                            0, 0, 0, 1
+                        )
+                        readonly property matrix4x4 imgUnshearMatrix: Qt.matrix4x4(
+                            1, -skew, 0, skew * ih / 2,
+                            0, 1, 0, 0,
+                            0, 0, 1, 0,
+                            0, 0, 0, 1
+                        )
+                        spacing: 0
+                        clip: false
+                        cacheBuffer: 720
+                        highlightRangeMode: ListView.StrictlyEnforceRange
+                        preferredHighlightBegin: (width - slotW) / 2
+                        preferredHighlightEnd: (width + slotW) / 2
+                        highlightMoveDuration: instantJump ? 0 : 420
+                        highlightMoveVelocity: instantJump ? -1 : 3000
+                        snapMode: ListView.SnapToItem
+                        boundsBehavior: Flickable.StopAtBounds
+                        maximumFlickVelocity: 6000
+
+                        function jumpToRealIndex(rIdx) {
+                            if (realCount <= 0) return
+                            const clamped = ((rIdx % realCount) + realCount) % realCount
+                            const targetVirtual = baseCycle * realCount + clamped
+                            instantJump = true
+                            currentIndex = targetVirtual
+                            positionViewAtIndex(targetVirtual, ListView.Center)
+                            instantJump = false
+                            initializedLoop = true
+                        }
+
+                        function findActiveRealIndex() {
+                            const active = SessionData.wallpaperPath || root.currentWallpaper
+                            if (active && realCount > 0) {
+                                for (let i = 0; i < realCount; i++) {
+                                    if (root.originalOf(wallModel.get(i, "fileName")) === active) {
+                                        return i
+                                    }
+                                }
+                            }
+                            return realCurrentIndex
+                        }
+
+                        function ensureLoopCentered() {
+                            if (realCount <= 0) return
+                            if (!initializedLoop) {
+                                jumpToRealIndex(findActiveRealIndex())
+                            } else if (currentIndex < 20 * realCount || currentIndex > 180 * realCount) {
+                                jumpToRealIndex(realCurrentIndex)
                             }
                         }
-                    }
-                    return realCurrentIndex
-                }
 
-                function ensureLoopCentered() {
-                    if (realCount <= 0) return
-                    if (!initializedLoop) {
-                        jumpToRealIndex(findActiveRealIndex())
-                    } else if (currentIndex < 20 * realCount || currentIndex > 180 * realCount) {
-                        jumpToRealIndex(realCurrentIndex)
-                    }
-                }
-
-                onRealCountChanged: {
-                    if (realCount > 0) {
-                        Qt.callLater(ensureLoopCentered)
-                    } else {
-                        initializedLoop = false
-                    }
-                }
-
-                onMovingChanged: {
-                    if (!moving && realCount > 0 && (currentIndex < 20 * realCount || currentIndex > 180 * realCount)) {
-                        jumpToRealIndex(realCurrentIndex)
-                    }
-                }
-
-                function applyCurrent() {
-                    if (realCount <= 0) return
-                    const targetPath = root.originalOf(wallModel.get(realCurrentIndex, "fileName"))
-                    root.carouselOpen = false
-                    root.triggerTransition(targetPath, false)
-                }
-
-                delegate: Item {
-                    id: slot
-                    width: carousel.slotW
-                    height: carousel.height
-                    readonly property int realIdx: carousel.realCount > 0 ? (index % carousel.realCount) : 0
-                    readonly property url thumbUrl: carousel.realCount > 0
-                        ? (wallModel.get(realIdx, "fileUrl") || "")
-                        : ""
-                    readonly property real d: (x + width / 2 - (carousel.contentX + carousel.width / 2)) / carousel.slotW
-                    readonly property real ad: Math.abs(d)
-                    readonly property real sc: ad <= 1
-                        ? carousel.sideBase + (1 - carousel.sideBase) * Math.pow(1 - ad, 1.35)
-                        : carousel.sideBase * Math.pow(0.86, ad - 1)
-                    z: Math.round(100 - ad * 10)
-                    opacity: Math.max(0, Math.min(1, 1.15 - 0.34 * ad))
-
-                    Item {
-                        id: card
-                        anchors.centerIn: parent
-                        width: carousel.iw
-                        height: carousel.ih
-                        scale: slot.sc
-                        transformOrigin: Item.Center
-                        transform: Matrix4x4 {
-                            matrix: Qt.matrix4x4(
-                                1, carousel.skew, 0, -carousel.skew * carousel.ih / 2,
-                                0, 1, 0, 0,
-                                0, 0, 1, 0,
-                                0, 0, 0, 1
-                            )
+                        onRealCountChanged: {
+                            if (realCount > 0) {
+                                Qt.callLater(ensureLoopCentered)
+                            } else {
+                                initializedLoop = false
+                            }
                         }
 
-                        Rectangle {
-                            anchors.fill: parent
-                            color: Theme.surfaceContainer
-                            border.width: slot.ad < 0.4 ? 2 : 1
-                            border.color: slot.ad < 0.4 ? Theme.primary : Theme.outline
+                        onMovingChanged: {
+                            if (!moving && realCount > 0 && (currentIndex < 20 * realCount || currentIndex > 180 * realCount)) {
+                                jumpToRealIndex(realCurrentIndex)
+                            }
                         }
 
-                        Item {
-                            anchors.fill: parent
-                            anchors.margins: carousel.bw
-                            clip: true
-                            Image {
+                        function applyCurrent() {
+                            if (realCount <= 0) return
+                            const targetPath = root.originalOf(wallModel.get(realCurrentIndex, "fileName"))
+                            root.carouselOpen = false
+                            root.triggerTransition(targetPath, false)
+                        }
+
+                        delegate: Item {
+                            id: slot
+                            width: carousel.slotW
+                            height: carousel.height
+                            readonly property int realIdx: carousel.realCount > 0 ? (index % carousel.realCount) : 0
+                            readonly property url thumbUrl: carousel.realCount > 0
+                                ? (wallModel.get(realIdx, "fileUrl") || "")
+                                : ""
+                            readonly property real d: (x + width / 2 - (carousel.contentX + carousel.width / 2)) / carousel.slotW
+                            readonly property real ad: Math.abs(d)
+                            readonly property real sc: ad <= 1
+                                ? carousel.sideBase + (1 - carousel.sideBase) * Math.pow(1 - ad, 1.35)
+                                : carousel.sideBase * Math.pow(0.86, ad - 1)
+                            z: Math.round(100 - ad * 10)
+                            opacity: Math.max(0, Math.min(1, 1.15 - 0.34 * ad))
+                            visible: opacity > 0.01
+
+                            Item {
+                                id: card
                                 anchors.centerIn: parent
-                                width: carousel.imgW
+                                width: carousel.iw
                                 height: carousel.ih
-                                fillMode: Image.PreserveAspectCrop
-                                source: slot.thumbUrl
-                                asynchronous: true
-                                cache: true
-                                mipmap: true
-                                sourceSize: Qt.size(carousel.imgW, carousel.ih)
+                                scale: slot.sc
+                                transformOrigin: Item.Center
                                 transform: Matrix4x4 {
-                                    matrix: Qt.matrix4x4(
-                                        1, -carousel.skew, 0, carousel.skew * carousel.ih / 2,
-                                        0, 1, 0, 0,
-                                        0, 0, 1, 0,
-                                        0, 0, 0, 1
-                                    )
+                                    matrix: carousel.cardShearMatrix
+                                }
+
+                                Rectangle {
+                                    anchors.fill: parent
+                                    color: Theme.surfaceContainer
+                                    border.width: slot.ad < 0.4 ? 2 : 1
+                                    border.color: slot.ad < 0.4 ? Theme.primary : Theme.outline
+                                }
+
+                                Item {
+                                    anchors.fill: parent
+                                    anchors.margins: carousel.bw
+                                    clip: true
+                                    Image {
+                                        anchors.centerIn: parent
+                                        width: carousel.imgW
+                                        height: carousel.ih
+                                        fillMode: Image.PreserveAspectCrop
+                                        source: slot.thumbUrl
+                                        asynchronous: true
+                                        cache: false
+                                        mipmap: true
+                                        sourceSize: carousel.thumbSourceSize
+                                        transform: Matrix4x4 {
+                                            matrix: carousel.imgUnshearMatrix
+                                        }
+                                    }
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: slot.ad < 0.5 ? carousel.applyCurrent() : (carousel.currentIndex = index)
                                 }
                             }
                         }
+                    }
 
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: slot.ad < 0.5 ? carousel.applyCurrent() : (carousel.currentIndex = index)
+                    // Bottom HUD Pill showing current wallpaper filename, index, and keybind hints
+                    Rectangle {
+                        anchors {
+                            horizontalCenter: parent.horizontalCenter
+                            bottom: parent.bottom
+                            bottomMargin: 44
+                        }
+                        visible: carousel.realCount > 0
+                        height: 42
+                        width: hudRow.implicitWidth + 36
+                        radius: 21
+                        color: Theme.withAlpha(Theme.surfaceContainerHigh, 0.92)
+                        border.width: 1
+                        border.color: Theme.withAlpha(Theme.outline, 0.4)
+
+                        Row {
+                            id: hudRow
+                            anchors.centerIn: parent
+                            spacing: 14
+
+                            StyledText {
+                                text: {
+                                    if (carousel.realCount <= 0) return ""
+                                    return String(wallModel.get(carousel.realCurrentIndex, "fileName")).replace(/\.jpg$/, "")
+                                }
+                                color: Theme.surfaceText
+                                font.pixelSize: Theme.fontSizeMedium
+                                font.weight: Font.Medium
+                            }
+
+                            StyledText {
+                                text: (carousel.realCurrentIndex + 1) + " / " + carousel.realCount
+                                color: Theme.primary
+                                font.pixelSize: Theme.fontSizeSmall
+                                font.weight: Font.Bold
+                            }
+
+                            StyledText {
+                                text: "←/→ browse  •  ↵ apply  •  R random  •  Esc close"
+                                color: Theme.surfaceVariantText
+                                font.pixelSize: Theme.fontSizeSmall
+                            }
                         }
                     }
-                }
-            }
 
-            // Bottom HUD Pill showing current wallpaper filename, index, and keybind hints
-            Rectangle {
-                anchors {
-                    horizontalCenter: parent.horizontalCenter
-                    bottom: parent.bottom
-                    bottomMargin: 44
-                }
-                visible: carousel.realCount > 0
-                height: 42
-                width: hudRow.implicitWidth + 36
-                radius: 21
-                color: Theme.withAlpha(Theme.surfaceContainerHigh, 0.92)
-                border.width: 1
-                border.color: Theme.withAlpha(Theme.outline, 0.4)
-
-                Row {
-                    id: hudRow
-                    anchors.centerIn: parent
-                    spacing: 14
-
+                    // Empty state
                     StyledText {
-                        text: {
-                            if (carousel.realCount <= 0) return ""
-                            return String(wallModel.get(carousel.realCurrentIndex, "fileName")).replace(/\.jpg$/, "")
-                        }
+                        anchors.centerIn: parent
+                        visible: wallModel.count === 0
+                        text: thumbsProc.running
+                            ? "Generating carousel thumbnails for " + root.wallsDir + "…"
+                            : "No wallpapers found in " + root.wallsDir
                         color: Theme.surfaceText
-                        font.pixelSize: Theme.fontSizeMedium
-                        font.weight: Font.Medium
-                    }
-
-                    StyledText {
-                        text: (carousel.realCurrentIndex + 1) + " / " + carousel.realCount
-                        color: Theme.primary
-                        font.pixelSize: Theme.fontSizeSmall
-                        font.weight: Font.Bold
-                    }
-
-                    StyledText {
-                        text: "←/→ browse  •  ↵ apply  •  R random  •  Esc close"
-                        color: Theme.surfaceVariantText
-                        font.pixelSize: Theme.fontSizeSmall
+                        font.pixelSize: Theme.fontSizeLarge
                     }
                 }
             }
-
-            // Empty state
-            StyledText {
-                anchors.centerIn: parent
-                visible: wallModel.count === 0
-                text: thumbsProc.running
-                    ? "Generating carousel thumbnails for " + root.wallsDir + "…"
-                    : "No wallpapers found in " + root.wallsDir
-                color: Theme.surfaceText
-                font.pixelSize: Theme.fontSizeLarge
-            }
-        }
     }
 }

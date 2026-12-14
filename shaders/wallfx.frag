@@ -147,14 +147,16 @@ vec3 contagion(vec2 uv) {
         }
     } else {
         c = texture(newTex, newUv(uv, zCon)).rgb;
-        vec2 bc = floor(cell);
-        bool edge = max(
-            max(arrivalAt(bc + vec2(1.0, 0.0)), arrivalAt(bc - vec2(1.0, 0.0))),
-            max(arrivalAt(bc + vec2(0.0, 1.0)), arrivalAt(bc - vec2(0.0, 1.0)))
-        ) > T;
         float life = clamp((T - a) / LIFE, 0.0, 1.0);
-        float burn = (1.0 - life) * (1.0 - life) * (edge ? 1.0 : 0.55);
-        c = mix(c, hot, burn * (0.55 + 0.45 * flick) * 0.85 * glow);
+        if (life < 1.0 && glow > 0.001) {
+            vec2 bc = floor(cell);
+            bool edge = max(
+                max(arrivalAt(bc + vec2(1.0, 0.0)), arrivalAt(bc - vec2(1.0, 0.0))),
+                max(arrivalAt(bc + vec2(0.0, 1.0)), arrivalAt(bc - vec2(0.0, 1.0)))
+            ) > T;
+            float burn = (1.0 - life) * (1.0 - life) * (edge ? 1.0 : 0.55);
+            c = mix(c, hot, burn * (0.55 + 0.45 * flick) * 0.85 * glow);
+        }
     }
     return c + ember.rgb * 0.22 * glow * energy * exp(-abs(s - T) / 0.006);
 }
@@ -174,10 +176,8 @@ vec3 outline(vec2 uv) {
     // True screen-pixel antialiasing (no noisy 8-bit texel fwidth artifacts)
     float inside = smoothstep(0.9, -0.9, sdPx);
 
-    // Stage dimming: darken and desaturate the old wallpaper according to stageDim
+    // Stage dimming parameters (oldTex sampled lazily only where old wallpaper is still visible)
     float dimRamp = escena(t / max(tDrawStart + tDrawDur * 0.5, 0.08));
-    vec3 st = oldAt(uv);
-    st = mix(st, vec3(luma(st)), min(stageDim * 1.25, 1.0) * dimRamp) * (1.0 - stageDim * dimRamp);
 
     // Cell quantization (1 px = smooth liquid, >=2 px = stepped cells)
     vec2 cuv = uv;
@@ -186,15 +186,32 @@ vec3 outline(vec2 uv) {
         cuv = (floor(uv * grid) + 0.5) / grid;
     }
 
-    // Stage 2: Character interior fills inward from silhouette
+    // Stage 2: Character interior fills inward from silhouette (skip when fully outside)
     float Ti = escena((t - tFillStart) / max(tFillDur, 0.001)) * 1.02 - 0.01;
-    float inDepth = texture(fieldTex, newUv(cuv, zCh)).g;
-    vec3 cIn = inDepth <= Ti ? texture(newTex, nuvCh).rgb : st;
+    float inDepth = 1.0;
+    bool inRevealed = false;
+    if (inside > 0.001) {
+        inDepth = texture(fieldTex, newUv(cuv, zCh)).g;
+        inRevealed = inDepth <= Ti;
+    }
 
-    // Stage 3: Background erupts outward from silhouette
+    // Stage 3: Background erupts outward from silhouette (skip 4-tap surface() when fully inside)
     float To = escena((t - tBgStart) / max(tBgDur, 0.001)) * 1.02 - 0.01;
-    float outOrder = surface(newUv(cuv, zBg));
-    vec3 cOut = outOrder <= To ? texture(newTex, newUv(uv, zBg)).rgb : st;
+    float outOrder = 1.0;
+    bool outRevealed = false;
+    if (inside < 0.999) {
+        outOrder = surface(newUv(cuv, zBg));
+        outRevealed = outOrder <= To;
+    }
+
+    vec3 st = vec3(0.0);
+    if ((inside > 0.001 && !inRevealed) || (inside < 0.999 && !outRevealed)) {
+        st = oldAt(uv);
+        st = mix(st, vec3(luma(st)), min(stageDim * 1.25, 1.0) * dimRamp) * (1.0 - stageDim * dimRamp);
+    }
+
+    vec3 cIn = (inside > 0.001) ? (inRevealed ? texture(newTex, nuvCh).rgb : st) : vec3(0.0);
+    vec3 cOut = (inside < 0.999) ? (outRevealed ? texture(newTex, newUv(uv, zBg)).rgb : st) : vec3(0.0);
     vec3 c = mix(cOut, cIn, inside);
 
     // Stage 1: Two pen strokes trace the character silhouette from top to bottom

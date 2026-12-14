@@ -117,14 +117,24 @@ def _value_noise(rng, w, h, scale):
 
 def _blur(a, sigma):
     import numpy as np
+    try:
+        import cv2
+        return cv2.GaussianBlur(a.astype(np.float32, copy=False), (0, 0), float(sigma), borderType=cv2.BORDER_REPLICATE)
+    except ImportError:
+        pass
     r = int(3 * sigma) + 1
     x = np.arange(-r, r + 1, dtype=np.float32)
     k = np.exp(-x * x / (2.0 * sigma * sigma))
     k /= k.sum()
-    a = np.pad(a, r, mode="edge")
-    a = sum(k[i] * a[:, i:i + a.shape[1] - 2 * r] for i in range(2 * r + 1))
-    a = sum(k[i] * a[i:i + a.shape[0] - 2 * r, :] for i in range(2 * r + 1))
-    return a
+    p = np.pad(a, r, mode="edge")
+    h, w = a.shape
+    tmp = np.zeros((h + 2 * r, w), dtype=np.float32)
+    for i in range(2 * r + 1):
+        tmp += k[i] * p[:, i:i + w]
+    out = np.zeros((h, w), dtype=np.float32)
+    for i in range(2 * r + 1):
+        out += k[i] * tmp[i:i + h, :]
+    return out
 
 
 def _rgb16(v, extra=None):
@@ -216,6 +226,7 @@ def spread():
     path = os.path.join(d, f"spread-{k}.png")
     liso = os.path.join(d, f"spread-{k}-liso.png")
     if not (os.path.exists(path) and os.path.exists(liso)):
+        _reexec_in_venv()
         _write_pair(path, liso, contagion_map(random.randrange(1 << 30)))
     return path, liso
 
@@ -264,39 +275,38 @@ def _cutout(im, model_name=DEFAULT_MODEL, num_threads=DEFAULT_THREADS):
 
     # Serialize model execution across processes so two sessions never coexist in RAM
     os.makedirs(CACHE, exist_ok=True)
-    global_lock = open(os.path.join(CACHE, ".cutout.lock"), "w")
-    fcntl.flock(global_lock, fcntl.LOCK_EX)
-    try:
-        import onnxruntime as ort
-        from rembg import new_session, remove
+    with open(os.path.join(CACHE, ".cutout.lock"), "w") as global_lock:
+        fcntl.flock(global_lock, fcntl.LOCK_EX)
+        try:
+            import onnxruntime as ort
+            from rembg import new_session, remove
 
-        if _session is None or _session_model != safe_model:
-            _session = None
-            _trim_memory()
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = max(1, min(4, int(num_threads)))
-            opts.inter_op_num_threads = 1
-            opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-            opts.enable_cpu_mem_arena = False
-            opts.enable_mem_pattern = False
+            if _session is None or _session_model != safe_model:
+                _session = None
+                _trim_memory()
+                opts = ort.SessionOptions()
+                opts.intra_op_num_threads = max(1, min(8, int(num_threads)))
+                opts.inter_op_num_threads = 1
+                opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+                opts.enable_cpu_mem_arena = False
+                opts.enable_mem_pattern = False
 
-            avail = set(ort.get_available_providers())
-            provs = []
-            if "CUDAExecutionProvider" in avail:
-                provs.append("CUDAExecutionProvider")
-            if "OpenVINOExecutionProvider" in avail:
-                provs.append(("OpenVINOExecutionProvider", {"device_type": "GPU", "cache_dir": os.path.join(CACHE, "ov")}))
-            provs.append("CPUExecutionProvider")
-            try:
-                _session = new_session(safe_model, sess_opts=opts, providers=provs)
-            except Exception:
-                _session = new_session(safe_model, sess_opts=opts, providers=["CPUExecutionProvider"])
-            _session_model = safe_model
+                avail = set(ort.get_available_providers())
+                provs = []
+                if "CUDAExecutionProvider" in avail:
+                    provs.append("CUDAExecutionProvider")
+                if "OpenVINOExecutionProvider" in avail:
+                    provs.append(("OpenVINOExecutionProvider", {"device_type": "GPU", "cache_dir": os.path.join(CACHE, "ov")}))
+                provs.append("CPUExecutionProvider")
+                try:
+                    _session = new_session(safe_model, sess_opts=opts, providers=provs)
+                except Exception:
+                    _session = new_session(safe_model, sess_opts=opts, providers=["CPUExecutionProvider"])
+                _session_model = safe_model
 
-        return remove(im, session=_session, only_mask=True)
-    finally:
-        fcntl.flock(global_lock, fcntl.LOCK_UN)
-        global_lock.close()
+            return remove(im, session=_session, only_mask=True)
+        finally:
+            fcntl.flock(global_lock, fcntl.LOCK_UN)
 
 
 def perfil(img, force=False, model_name=DEFAULT_MODEL, num_threads=DEFAULT_THREADS):
@@ -318,125 +328,150 @@ def perfil(img, force=False, model_name=DEFAULT_MODEL, num_threads=DEFAULT_THREA
     except ImportError:
         return None
 
-    cv2.setNumThreads(max(1, min(4, int(num_threads))))
+    cv2.setNumThreads(max(1, min(8, int(num_threads))))
 
-    lock = open(base + ".lock", "w")
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    try:
-        if not force and os.path.exists(meta_path):
-            with open(meta_path, encoding="utf-8") as f:
-                meta = json.load(f)
-            if not meta.get("ok"):
-                return None
-            if os.path.exists(base + "-campo.png") and os.path.exists(base + "-linea.png"):
-                return base + "-campo.png", base + "-linea.png"
+    with open(base + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            if not force and os.path.exists(meta_path):
+                with open(meta_path, encoding="utf-8") as f:
+                    meta = json.load(f)
+                if not meta.get("ok"):
+                    return None
+                if os.path.exists(base + "-campo.png") and os.path.exists(base + "-linea.png"):
+                    return base + "-campo.png", base + "-linea.png"
 
-        im = Image.open(img).convert("RGB")
-        im.thumbnail((FIELD_MAX, FIELD_MAX))
-        mask_path = base + "-mascara.png"
-        if os.path.exists(mask_path):
-            mask = Image.open(mask_path).convert("L")
-        else:
-            raw_mask = _cutout(im, model_name=model_name, num_threads=num_threads)
-            if raw_mask is None:
+            with Image.open(img) as src_im:
+                im = src_im.convert("RGB")
+            im.thumbnail((FIELD_MAX, FIELD_MAX))
+            im_size = im.size
+            mask_path = base + "-mascara.png"
+            if os.path.exists(mask_path):
+                with Image.open(mask_path) as raw_m:
+                    mask = raw_m.convert("L")
+            else:
+                raw_mask = _cutout(im, model_name=model_name, num_threads=num_threads)
+                if raw_mask is None:
+                    im.close()
+                    return None
+                mask = raw_mask.convert("L")
+                raw_mask.close()
+                mask.save(mask_path)
+            im.close()
+            resized_mask = mask.resize(im_size)
+            mask.close()
+            m = np.asarray(resized_mask, np.float32) / 255.0
+            resized_mask.close()
+            h, w = m.shape
+            b = (m > 0.5).astype(np.uint8)
+            n, lab, stats, _ = cv2.connectedComponentsWithStats(b, connectivity=8)
+            keep = np.zeros(n, bool)
+            keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= 0.002 * w * h
+            b = keep[lab].astype(np.uint8)
+            del lab, stats, keep
+            cover = float(b.mean())
+            unsure = float(((m > 0.1) & (m < 0.9)).mean())
+            ok = 0.008 <= cover <= 0.72 and unsure <= 0.075
+            meta = {"img": img, "ok": ok, "cover": round(cover, 3), "unsure": round(unsure, 3), "w": w, "h": h}
+            if not ok:
+                with open(meta_path, "w", encoding="utf-8") as f:
+                    json.dump(meta, f)
                 return None
-            mask = raw_mask.convert("L")
-            mask.save(mask_path)
-        m = np.asarray(mask.resize(im.size), np.float32) / 255.0
-        h, w = m.shape
-        b = (m > 0.5).astype(np.uint8)
-        n, lab, stats, _ = cv2.connectedComponentsWithStats(b, connectivity=8)
-        keep = np.zeros(n, bool)
-        keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= 0.002 * w * h
-        b = keep[lab].astype(np.uint8)
-        cover = float(b.mean())
-        unsure = float(((m > 0.1) & (m < 0.9)).mean())
-        ok = 0.008 <= cover <= 0.72 and unsure <= 0.075
-        meta = {"img": img, "ok": ok, "cover": round(cover, 3), "unsure": round(unsure, 3), "w": w, "h": h}
-        if not ok:
+
+            # Smooth staircase jaggies on the binary mask before contour & distance extraction
+            b_smooth = cv2.GaussianBlur(b.astype(np.float32), (0, 0), 1.15)
+            b = (b_smooth >= 0.5).astype(np.uint8)
+            del b_smooth
+
+            din = cv2.distanceTransform(b, cv2.DIST_L2, 5)
+            dout = cv2.distanceTransform(1 - b, cv2.DIST_L2, 5)
+            # Sub-pixel signed distance with Gaussian smoothing to eliminate pixel-grid stair-stepping
+            sd_raw = (dout - din) + (0.5 - np.clip(m, 0.0, 1.0)) * 0.85
+            del m
+            sd = cv2.GaussianBlur(sd_raw.astype(np.float32), (0, 0), 1.15)
+            del sd_raw
+
+            inner = np.clip(din / max(float(np.percentile(din[b > 0], 99)), 1.0), 0, 1)
+            del din
+
+            rng = np.random.default_rng(int(_key(img)[:8], 16))
+            noise = 0.6 * _value_noise(rng, w, h, w / 9.0) + 0.4 * _value_noise(rng, w, h, w / 28.0)
+            warped = (dout * (0.75 + 0.5 * noise) + noise * 0.08 * max(w, h)).astype(np.float32)
+            outside = b == 0
+            order = np.zeros((h, w), np.float32)
+            vals = warped[outside]
+            r = np.empty(vals.size, dtype=np.int32)
+            r[np.argsort(vals, kind="stable")] = np.arange(vals.size, dtype=np.int32)
+            order[outside] = r.astype(np.float32) / max(vals.size - 1, 1)
+            del vals, r, warped, noise, outside
+
+            edge = np.zeros((h, w), np.uint8)
+            param_at = np.zeros((h, w), np.float32)
+            contours, _ = cv2.findContours(b, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+            del b
+            for c in contours:
+                if len(c) < 40 or abs(cv2.contourArea(c)) < 0.0008 * w * h:
+                    continue
+                c = c[:, 0, :]
+                seg = np.sqrt((np.diff(c, axis=0, append=c[:1]) ** 2).sum(1))
+                s = np.concatenate([[0], np.cumsum(seg)[:-1]])
+                L = s[-1] + seg[-1]
+                s = (s - s[np.argmin(c[:, 1])]) % L
+                p = np.minimum(s, L - s) / (L / 2)
+                p[(c[:, 0] <= 1) | (c[:, 0] >= w - 2) | (c[:, 1] <= 1) | (c[:, 1] >= h - 2)] = -1
+                edge[c[:, 1], c[:, 0]] = 1
+                param_at[c[:, 1], c[:, 0]] = p
+            line = np.zeros((h, w), np.uint8)
+            if edge.any():
+                _, labels = cv2.distanceTransformWithLabels(
+                    1 - edge, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
+                )
+                ys, xs = np.nonzero(edge)
+                table = np.concatenate([[0], param_at[ys, xs]])
+                near = np.abs(sd) < SD_RANGE
+                v = table[labels[near]]
+                line[near] = np.where(v < 0, 0, np.clip(v * 255, 1, 255)).astype(np.uint8)
+                del labels, ys, xs, table, near, v
+            del edge, param_at
+
+            rgb = np.zeros((h, w, 3), np.uint8)
+            rgb[..., 0] = np.clip(dout / WIDE * 255, 0, 255)
+            rgb[..., 1] = np.clip(inner * 255, 0, 255)
+            rgb[..., 2] = np.clip((sd + SD_RANGE) / (2 * SD_RANGE) * 255, 0, 255)
+            del dout, inner, sd
+            smooth = cv2.GaussianBlur(order, (0, 0), 4.0)
+            del order
+            linea = _rgb16(smooth, extra=line)
+            del smooth, line
+            for suffix, arr, mode in (("-campo.png", rgb, "RGB"), ("-linea.png", linea, "RGB")):
+                tmp = f"{base}{suffix}.{os.getpid()}.tmp.png"
+                Image.fromarray(arr, mode).save(tmp)
+                os.replace(tmp, base + suffix)
+            del rgb, linea
             with open(meta_path, "w", encoding="utf-8") as f:
                 json.dump(meta, f)
-            return None
-
-        # Smooth staircase jaggies on the binary mask before contour & distance extraction
-        b_smooth = cv2.GaussianBlur(b.astype(np.float32), (0, 0), 1.15)
-        b = (b_smooth >= 0.5).astype(np.uint8)
-
-        din = cv2.distanceTransform(b, cv2.DIST_L2, 5)
-        dout = cv2.distanceTransform(1 - b, cv2.DIST_L2, 5)
-        # Sub-pixel signed distance with Gaussian smoothing to eliminate pixel-grid stair-stepping
-        sd_raw = (dout - din) + (0.5 - np.clip(m, 0.0, 1.0)) * 0.85
-        sd = cv2.GaussianBlur(sd_raw.astype(np.float32), (0, 0), 1.15)
-
-        inner = np.clip(din / max(float(np.percentile(din[b > 0], 99)), 1.0), 0, 1)
-
-        rng = np.random.default_rng(int(_key(img)[:8], 16))
-        noise = 0.6 * _value_noise(rng, w, h, w / 9.0) + 0.4 * _value_noise(rng, w, h, w / 28.0)
-        warped = (dout * (0.75 + 0.5 * noise) + noise * 0.08 * max(w, h)).astype(np.float32)
-        outside = b == 0
-        order = np.zeros((h, w), np.float32)
-        vals = warped[outside]
-        r = np.empty(vals.size, dtype=np.int32)
-        r[np.argsort(vals, kind="stable")] = np.arange(vals.size, dtype=np.int32)
-        order[outside] = r.astype(np.float32) / max(vals.size - 1, 1)
-        del vals, r, warped, noise
-
-        edge = np.zeros((h, w), np.uint8)
-        param_at = np.zeros((h, w), np.float32)
-        contours, _ = cv2.findContours(b, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
-        for c in contours:
-            if len(c) < 40 or abs(cv2.contourArea(c)) < 0.0008 * w * h:
-                continue
-            c = c[:, 0, :]
-            seg = np.sqrt((np.diff(c, axis=0, append=c[:1]) ** 2).sum(1))
-            s = np.concatenate([[0], np.cumsum(seg)[:-1]])
-            L = s[-1] + seg[-1]
-            s = (s - s[np.argmin(c[:, 1])]) % L
-            p = np.minimum(s, L - s) / (L / 2)
-            p[(c[:, 0] <= 1) | (c[:, 0] >= w - 2) | (c[:, 1] <= 1) | (c[:, 1] >= h - 2)] = -1
-            edge[c[:, 1], c[:, 0]] = 1
-            param_at[c[:, 1], c[:, 0]] = p
-        line = np.zeros((h, w), np.uint8)
-        if edge.any():
-            _, labels = cv2.distanceTransformWithLabels(
-                1 - edge, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
-            )
-            ys, xs = np.nonzero(edge)
-            table = np.concatenate([[0], param_at[ys, xs]])
-            near = np.abs(sd) < SD_RANGE
-            v = table[labels[near]]
-            line[near] = np.where(v < 0, 0, np.clip(v * 255, 1, 255)).astype(np.uint8)
-
-        rgb = np.zeros((h, w, 3), np.uint8)
-        rgb[..., 0] = np.clip(dout / WIDE * 255, 0, 255)
-        rgb[..., 1] = np.clip(inner * 255, 0, 255)
-        rgb[..., 2] = np.clip((sd + SD_RANGE) / (2 * SD_RANGE) * 255, 0, 255)
-        smooth = cv2.GaussianBlur(order, (0, 0), 4.0)
-        linea = _rgb16(smooth, extra=line)
-        for suffix, arr, mode in (("-campo.png", rgb, "RGB"), ("-linea.png", linea, "RGB")):
-            tmp = f"{base}{suffix}.{os.getpid()}.tmp.png"
-            Image.fromarray(arr, mode).save(tmp)
-            os.replace(tmp, base + suffix)
-        with open(meta_path, "w", encoding="utf-8") as f:
-            json.dump(meta, f)
-        return base + "-campo.png", base + "-linea.png"
-    finally:
-        fcntl.flock(lock, fcntl.LOCK_UN)
-        lock.close()
-        _trim_memory()
+            return base + "-campo.png", base + "-linea.png"
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            _trim_memory()
 
 
 def contagio(_img=None):
     path, liso = spread()
-    if os.fork() == 0:
-        try:
-            null = os.open(os.devnull, os.O_RDWR)
-            for fd in (0, 1, 2):
-                os.dup2(null, fd)
-            os.setsid()
-            renew(path)
-        finally:
-            os._exit(0)
+    py = VENV_PY if os.path.exists(VENV_PY) else sys.executable
+    try:
+        # Spawn a clean detached subprocess instead of os.fork() so an ONNX/OpenMP parent
+        # never forks its 1 GB heap or risks thread-pool deadlocks while renewing a map.
+        subprocess.Popen(
+            [py, os.path.abspath(__file__), "_renew", path],
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+    except OSError:
+        pass
     return path, liso
 
 
@@ -464,44 +499,70 @@ def _is_cached(img):
 
 
 def warm(folder, model_name=DEFAULT_MODEL, num_threads=DEFAULT_THREADS):
+    global _session, _session_model
     _lower_priority()
     os.makedirs(CACHE, exist_ok=True)
-    lock = open(os.path.join(CACHE, ".warm.lock"), "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return
-
-    # 1) Build at most 3 initial contagion maps if missing, then top up gently
-    d = os.path.join(CACHE, "spread")
-    os.makedirs(d, exist_ok=True)
-    for k in range(POOL):
-        path, liso = os.path.join(d, f"spread-{k}.png"), os.path.join(d, f"spread-{k}-liso.png")
-        if not (os.path.exists(path) and os.path.exists(liso)):
-            _write_pair(path, liso, contagion_map(random.randrange(1 << 30)))
-            _trim_memory()
-            time.sleep(0.1)
-
-    if not os.path.isdir(folder):
-        return
-    exts = (".jpg", ".jpeg", ".png", ".webp")
-
-    for name in sorted(os.listdir(folder)):
-        path = os.path.join(folder, name)
-        if not (name.lower().endswith(exts) and os.path.isfile(path)):
-            continue
-        if _is_cached(path):
-            continue
-        if _available_ram_mb() < 1500:
-            print("paused    low available RAM (<1.5 GB), stopping background warm", file=sys.stderr, flush=True)
-            break
+    with open(os.path.join(CACHE, ".warm.lock"), "w") as lock:
         try:
-            r = perfil(path, model_name=model_name, num_threads=num_threads)
-            print(("perfil  " if r else "contagio") + "  " + name, flush=True)
-        except Exception as e:
-            print(f"error     {name}: {e}", file=sys.stderr, flush=True)
-        _trim_memory()
-        time.sleep(0.35)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return
+        try:
+            d = os.path.join(CACHE, "spread")
+            os.makedirs(d, exist_ok=True)
+            missing_spreads = [
+                k for k in range(POOL)
+                if not (
+                    os.path.exists(os.path.join(d, f"spread-{k}.png"))
+                    and os.path.exists(os.path.join(d, f"spread-{k}-liso.png"))
+                )
+            ]
+
+            exts = (".jpg", ".jpeg", ".png", ".webp")
+            uncached_walls = []
+            if os.path.isdir(folder):
+                for name in sorted(os.listdir(folder)):
+                    path = os.path.join(folder, name)
+                    if name.lower().endswith(exts) and os.path.isfile(path) and not _is_cached(path):
+                        uncached_walls.append((name, path))
+
+            # Fast exit without spinning up the Python venv when everything is already cached
+            if not missing_spreads and not uncached_walls:
+                return
+
+            # Release lock before execv so the re-exec'd process can acquire it cleanly
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            _reexec_in_venv()
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            for k in missing_spreads:
+                path, liso = os.path.join(d, f"spread-{k}.png"), os.path.join(d, f"spread-{k}-liso.png")
+                if not (os.path.exists(path) and os.path.exists(liso)):
+                    _write_pair(path, liso, contagion_map(random.randrange(1 << 30)))
+                    _trim_memory()
+                    time.sleep(0.1)
+
+            for name, path in uncached_walls:
+                if _is_cached(path):
+                    continue
+                if _available_ram_mb() < 1500:
+                    print("paused    low available RAM (<1.5 GB), stopping background warm", file=sys.stderr, flush=True)
+                    break
+                try:
+                    r = perfil(path, model_name=model_name, num_threads=num_threads)
+                    print(("perfil  " if r else "contagio") + "  " + name, flush=True)
+                except Exception as e:
+                    print(f"error     {name}: {e}", file=sys.stderr, flush=True)
+                _trim_memory()
+                time.sleep(0.35)
+        finally:
+            _session = None
+            _session_model = None
+            _trim_memory()
+            try:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            except OSError:
+                pass
 
 
 def sync_thumbs(src_dir, dst_dir):
@@ -509,78 +570,85 @@ def sync_thumbs(src_dir, dst_dir):
     if not os.path.isdir(src_dir):
         return 0
     os.makedirs(dst_dir, exist_ok=True)
-    lock = open(os.path.join(CACHE, ".thumbs.lock"), "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return 0
-
-    exts = (".jpg", ".jpeg", ".png", ".webp")
-    valid_names = set()
-    to_build = []
-    for name in sorted(os.listdir(src_dir)):
-        src_path = os.path.join(src_dir, name)
-        if not (name.lower().endswith(exts) and os.path.isfile(src_path)):
-            continue
-        thumb_name = name + ".jpg"
-        valid_names.add(thumb_name)
-        dst_path = os.path.join(dst_dir, thumb_name)
-        if os.path.exists(dst_path) and os.path.getsize(dst_path) > 0:
-            if os.path.getmtime(dst_path) >= os.path.getmtime(src_path):
-                continue
-        to_build.append((src_path, dst_path))
-
-    magick = shutil.which("magick")
-    if magick and to_build:
-        # Process 1 image at a time with memory/thread limits so ImageMagick never spikes RAM
-        for src_path, dst_path in to_build:
-            tmp_path = f"{dst_path}.{os.getpid()}.tmp.jpg"
-            res = subprocess.run(
-                [
-                    magick,
-                    "-limit", "thread", "2",
-                    "-limit", "memory", "256MiB",
-                    "-limit", "map", "512MiB",
-                    src_path,
-                    "-auto-orient",
-                    "-thumbnail", "900x420^",
-                    "-strip",
-                    "-quality", "85",
-                    tmp_path,
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            if res.returncode == 0 and os.path.exists(tmp_path):
-                os.replace(tmp_path, dst_path)
-            elif os.path.exists(tmp_path):
-                os.remove(tmp_path)
-    elif to_build:
-        _reexec_in_venv()
+    with open(os.path.join(CACHE, ".thumbs.lock"), "w") as lock:
         try:
-            from PIL import Image, ImageOps
-            for src_path, dst_path in to_build:
-                tmp_path = f"{dst_path}.{os.getpid()}.tmp.jpg"
-                try:
-                    with Image.open(src_path) as im:
-                        im = ImageOps.exif_transpose(im).convert("RGB")
-                        im = ImageOps.fit(im, (900, 420), method=Image.Resampling.LANCZOS)
-                        im.save(tmp_path, "JPEG", quality=85, optimize=True)
-                    os.replace(tmp_path, dst_path)
-                except Exception:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
-                _trim_memory()
-        except ImportError:
-            pass
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 0
+        try:
+            exts = (".jpg", ".jpeg", ".png", ".webp")
+            valid_names = set()
+            to_build = []
+            for name in sorted(os.listdir(src_dir)):
+                src_path = os.path.join(src_dir, name)
+                if not (name.lower().endswith(exts) and os.path.isfile(src_path)):
+                    continue
+                thumb_name = name + ".jpg"
+                valid_names.add(thumb_name)
+                dst_path = os.path.join(dst_dir, thumb_name)
+                if os.path.exists(dst_path) and os.path.getsize(dst_path) > 0:
+                    if os.path.getmtime(dst_path) >= os.path.getmtime(src_path):
+                        continue
+                to_build.append((src_path, dst_path))
 
-    for name in os.listdir(dst_dir):
-        if name.endswith(".tmp.jpg") or (name.endswith(".jpg") and name not in valid_names):
+            magick = shutil.which("magick")
+            if magick and to_build:
+                # Process 1 image at a time with memory/thread limits so ImageMagick never spikes RAM
+                for src_path, dst_path in to_build:
+                    tmp_path = f"{dst_path}.{os.getpid()}.tmp.jpg"
+                    res = subprocess.run(
+                        [
+                            magick,
+                            "-limit", "thread", "2",
+                            "-limit", "memory", "256MiB",
+                            "-limit", "map", "512MiB",
+                            src_path,
+                            "-auto-orient",
+                            "-thumbnail", "900x420^",
+                            "-strip",
+                            "-quality", "85",
+                            tmp_path,
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    if res.returncode == 0 and os.path.exists(tmp_path):
+                        os.replace(tmp_path, dst_path)
+                    elif os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+            elif to_build:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                _reexec_in_venv()
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    from PIL import Image, ImageOps
+                    for src_path, dst_path in to_build:
+                        tmp_path = f"{dst_path}.{os.getpid()}.tmp.jpg"
+                        try:
+                            with Image.open(src_path) as im:
+                                im = ImageOps.exif_transpose(im).convert("RGB")
+                                im = ImageOps.fit(im, (900, 420), method=Image.Resampling.LANCZOS)
+                                im.save(tmp_path, "JPEG", quality=85, optimize=True)
+                            os.replace(tmp_path, dst_path)
+                        except Exception:
+                            if os.path.exists(tmp_path):
+                                os.remove(tmp_path)
+                        _trim_memory()
+                except ImportError:
+                    pass
+
+            for name in os.listdir(dst_dir):
+                if name.endswith(".tmp.jpg") or (name.endswith(".jpg") and name not in valid_names):
+                    try:
+                        os.remove(os.path.join(dst_dir, name))
+                    except OSError:
+                        pass
+            return 0
+        finally:
             try:
-                os.remove(os.path.join(dst_dir, name))
+                fcntl.flock(lock, fcntl.LOCK_UN)
             except OSError:
                 pass
-    return 0
 
 
 def status():
@@ -618,34 +686,39 @@ def status():
 def install():
     _lower_priority()
     os.makedirs(VENV, exist_ok=True)
-    lock_file = open(os.path.join(VENV, ".install.lock"), "w")
-    try:
-        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("wallfx: install is already running", file=sys.stderr)
-        return 0
+    with open(os.path.join(VENV, ".install.lock"), "w") as lock_file:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("wallfx: install is already running", file=sys.stderr)
+            return 0
+        try:
+            venv_dir = os.path.join(VENV, "venv")
+            pkgs = ["rembg", "onnxruntime", "opencv-python-headless", "numpy", "pillow"]
+            env = os.environ.copy()
+            env["UV_CONCURRENT_INSTALLS"] = "2"
+            env["UV_CONCURRENT_DOWNLOADS"] = "2"
+            env["UV_CONCURRENT_BUILDS"] = "1"
 
-    venv_dir = os.path.join(VENV, "venv")
-    pkgs = ["rembg", "onnxruntime", "opencv-python-headless", "numpy", "pillow"]
-    env = os.environ.copy()
-    env["UV_CONCURRENT_INSTALLS"] = "2"
-    env["UV_CONCURRENT_DOWNLOADS"] = "2"
-    env["UV_CONCURRENT_BUILDS"] = "1"
+            uv = shutil.which("uv")
+            if uv:
+                subprocess.run([uv, "venv", "-q", venv_dir], check=True, env=env)
+                subprocess.run([uv, "pip", "install", "-q", "--python", VENV_PY, *pkgs], check=True, env=env)
+            else:
+                subprocess.run([sys.executable, "-m", "venv", venv_dir], check=True, env=env)
+                pip_bin = os.path.join(venv_dir, "bin", "pip")
+                subprocess.run([pip_bin, "install", "-q", "--upgrade", "pip"], check=True, env=env)
+                subprocess.run([pip_bin, "install", "-q", *pkgs], check=True, env=env)
 
-    uv = shutil.which("uv")
-    if uv:
-        subprocess.run([uv, "venv", "-q", venv_dir], check=True, env=env)
-        subprocess.run([uv, "pip", "install", "-q", "--python", VENV_PY, *pkgs], check=True, env=env)
-    else:
-        subprocess.run([sys.executable, "-m", "venv", venv_dir], check=True, env=env)
-        pip_bin = os.path.join(venv_dir, "bin", "pip")
-        subprocess.run([pip_bin, "install", "-q", "--upgrade", "pip"], check=True, env=env)
-        subprocess.run([pip_bin, "install", "-q", *pkgs], check=True, env=env)
-
-    # Prebuild a single spread map so immediate contagion transitions work without spiking CPU
-    subprocess.run([VENV_PY, os.path.abspath(__file__), "spread"], check=True, stdout=subprocess.DEVNULL, env=env)
-    print("ready: wallfx environment installed")
-    return 0
+            # Prebuild a single spread map so immediate contagion transitions work without spiking CPU
+            subprocess.run([VENV_PY, os.path.abspath(__file__), "spread"], check=True, stdout=subprocess.DEVNULL, env=env)
+            print("ready: wallfx environment installed")
+            return 0
+        finally:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_UN)
+            except OSError:
+                pass
 
 
 def _parse_opts(rest):
@@ -693,14 +766,32 @@ def main(argv):
         dst = rest[1] if len(rest) >= 2 and rest[1] else THUMBS_DEFAULT
         return sync_thumbs(os.path.expanduser(src), os.path.expanduser(dst))
 
-    _reexec_in_venv()
     mode, model_name, threads, force, no_wait, pos = _parse_opts(rest)
 
+    if cmd == "_renew":
+        if not pos:
+            return 2
+        _reexec_in_venv()
+        renew(pos[0])
+        return 0
     if cmd == "spread":
         print(*contagio(None))
         return 0
     if cmd == "perfil":
-        r = perfil(os.path.expanduser(pos[0]), force=force, model_name=model_name, num_threads=threads)
+        if not pos:
+            print("wallfx: perfil requires an image path", file=sys.stderr)
+            return 2
+        img = os.path.expanduser(pos[0])
+        if not force and _is_cached(img):
+            base = os.path.join(CACHE, "perfil", _key(img))
+            with open(base + ".json", encoding="utf-8") as f:
+                meta = json.load(f)
+            if not meta.get("ok"):
+                return 1
+            print(base + "-campo.png", base + "-linea.png")
+            return 0
+        _reexec_in_venv()
+        r = perfil(img, force=force, model_name=model_name, num_threads=threads)
         if not r:
             return 1
         print(*r)
@@ -710,6 +801,9 @@ def main(argv):
         warm(target, model_name=model_name, num_threads=threads)
         return 0
     if cmd == "elige":
+        if not pos:
+            print("wallfx: elige requires an image path", file=sys.stderr)
+            return 2
         img = os.path.expanduser(pos[0])
         if mode == "contagion" or os.path.basename(img) in sin_perfil():
             print("contagio", *contagio(img))
@@ -725,6 +819,7 @@ def main(argv):
             if meta.get("ok") and os.path.exists(base + "-campo.png") and os.path.exists(base + "-linea.png"):
                 r = (base + "-campo.png", base + "-linea.png")
         elif os.path.exists(VENV_PY) and not no_wait:
+            _reexec_in_venv()
             import signal
             def _timeout(*_):
                 raise TimeoutError
